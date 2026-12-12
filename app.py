@@ -561,6 +561,24 @@ def find_browser():
     return None
 
 
+def window_profile():
+    return os.path.join(tempfile.gettempdir(), "mvdl-profile")
+
+
+def wait_window(proc):
+    """Uygulama penceresi kapanana kadar bekler. Windows'ta Edge bazen kendini yeni
+    surecle acar (ya da acik pencereye devreder) ve bizim baslattigimiz surec hemen
+    biter; pencere acik oldugu surece profil klasorunde 'lockfile' durur."""
+    proc.wait()
+    if os.name != "nt":
+        return
+    lock = os.path.join(window_profile(), "lockfile")
+    gone = 0
+    while gone < 5:                            # 5 sn ust uste yoksa pencere kapanmistir
+        gone = 0 if os.path.exists(lock) else gone + 1
+        time.sleep(1)
+
+
 def open_window(url):
     """Uygulama penceresini acar; kendi surecini (Popen) dondurur ki
     pencere kapaninca sunucu da kapanabilsin. Tarayici yoksa None doner."""
@@ -569,7 +587,7 @@ def open_window(url):
     if not browser:
         webbrowser.open(url)
         return None
-    profile = os.path.join(tempfile.gettempdir(), "mvdl-profile")
+    profile = window_profile()
     args = [browser, f"--app={url}", f"--user-data-dir={profile}",
             "--no-first-run", "--no-default-browser-check", "--new-window",
             "--window-size=1180,860"]
@@ -618,7 +636,7 @@ def main():
     if proc is not None:
         # Kullanici uygulama penceresini kapatinca sureci biter -> sunucuyu durdur.
         try:
-            proc.wait()
+            wait_window(proc)
         except KeyboardInterrupt:
             pass
         httpd.shutdown()
