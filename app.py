@@ -47,6 +47,17 @@ def headers_for(referer):
     return h
 
 
+def keep_awake(on):
+    """Windows: indirme surerken PC bosta diye uyumasin (uyku ag klasorunu koparir).
+    Istek cagiran thread'e baglidir; hep ayni (scheduler) thread'den cagrilmali."""
+    if os.name != "nt":
+        return
+    import ctypes
+    ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+    ctypes.windll.kernel32.SetThreadExecutionState(
+        ctypes.c_uint(ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if on else 0)))
+
+
 # ---------------------------------------------------------------------------
 # Is yoneticisi
 # ---------------------------------------------------------------------------
@@ -208,16 +219,25 @@ class Manager:
 
     def _scheduler(self):
         tick = 0
+        awake = False
         while True:
             try:
+                busy = any(j.state in ("running", "muxing", "detecting")
+                           for j in list(self.jobs.values()))
+                if busy != awake:
+                    keep_awake(busy)
+                    awake = busy
                 started = False
                 if self._active() < self.settings["max_parallel"]:
                     for jid in list(self.order):
                         job = self.jobs.get(jid)
-                        if job and job.state == "queued":
+                        old = getattr(job, "_thread", None)
+                        if job and job.state == "queued" and not (old and old.is_alive()):
+                            job.reset_for_retry()     # eski is bitti; izleri temizle
                             job.state = "running"
-                            threading.Thread(target=self._run_job, args=(job,),
-                                             daemon=True).start()
+                            job._thread = threading.Thread(
+                                target=self._run_job, args=(job,), daemon=True)
+                            job._thread.start()
                             started = True
                             if self._active() >= self.settings["max_parallel"]:
                                 break

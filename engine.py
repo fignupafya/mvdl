@@ -16,6 +16,7 @@ Parcalama (m3u8 ayristirma) mantigi hlsdl.py'den gelir (tek kaynak).
 
 import os
 import re
+import errno
 import time
 import json
 import random
@@ -30,6 +31,10 @@ from hlsdl import (parse_master, parse_media, parse_subtitles, DRMError,
                    get_aes_decryptor, pick_rendition, UA_FALLBACKS)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# Disk/ag klasoru (NAS) gecici hatalarinda: deneme sayisi x bekleme (~3 dk).
+# PC uykudan uyaninca Wi-Fi + SMB'nin geri gelmesine yeter.
+IO_RETRIES = 36
+IO_WAIT = 5.0
 HARD_MAX_CONN = 64          # guvenlik tavani (kullanici 100 dese de gecmez)
 
 
@@ -226,6 +231,8 @@ class Job:
         }
 
     def _set_error(self, code, raw=""):
+        if self.state in ("canceled", "queued"):
+            return                  # kullanici iptal etti / yeniden kuyrukta: ezme
         self.state = "error"
         self.error_code = code
         self.error = raw or code
@@ -233,6 +240,29 @@ class Job:
     # ---- ic yardimcilar ----
     def _stop(self):
         return self._cancel.is_set()
+
+    def reset_for_retry(self):
+        """Hata/iptal sonrasi yeniden deneme: eski iptal ve hata izlerini temizle."""
+        self._cancel.clear()
+        self._go.set()
+        self._failures = []
+        self._fatal = ""
+        self._auto_retries = 0
+        self.error = ""; self.error_code = ""
+        self.state = "queued"
+
+    def _io_retry(self, fn):
+        """Dosya islemini gecici hatalarda tekrarla. Ag klasorunde baglanti kopunca
+        (uyku, Wi-Fi) Windows acik dosyada '[Errno 22] Invalid argument' verir;
+        fn her denemede dosyayi BASTAN acmali."""
+        for attempt in range(1, IO_RETRIES + 1):
+            try:
+                return fn()
+            except OSError as e:
+                if e.errno == errno.ENOSPC or attempt == IO_RETRIES:
+                    raise                        # disk dolu: beklemek ise yaramaz
+                if self._cancel.wait(IO_WAIT):
+                    raise
 
     def _wait_if_paused(self):
         while not self._go.is_set():
@@ -332,6 +362,8 @@ class Job:
     def run(self):
         try:
             self._start_ts = self._last_ts = time.time()
+            self.done = 0; self.bytes = 0; self._last_bytes = 0   # tekrar denemede cift sayma
+            self._failures = []
             self.state = "running"
             self.error = ""; self.error_code = ""
 
@@ -369,6 +401,8 @@ class Job:
                                 f"{len(self._failures)} parca inemedi"); return
 
             self._assemble_and_mux(media)
+            if self._stop():
+                return
             self.state = "done"
         except DRMError:
             self._set_error("drm")
@@ -449,9 +483,12 @@ class Job:
                     raise RuntimeError("AES kutuphanesi yok (pip install pycryptodome)")
                 data = self._aes(data, self._get_key(seg.key.uri), seg.key.iv)
             tmp = dest + ".part"
-            with open(tmp, "wb") as f:
-                f.write(data)
-            os.replace(tmp, dest)
+
+            def save():
+                with open(tmp, "wb") as f:
+                    f.write(data)
+                os.replace(tmp, dest)
+            self._io_retry(save)
             with self._lock:
                 self.done += 1
                 self.bytes += len(data)
@@ -480,27 +517,26 @@ class Job:
     def _assemble_and_mux(self, media):
         self.state = "muxing"
         parts_dir = self._parts_dir()
-        # Ara birlestirme dosyasi is klasorunun ICINDE (cakisma olmaz)
-        raw = os.path.join(parts_dir, "_merged." + ("mp4" if media.is_fmp4 else "ts"))
-        with open(raw, "wb") as out:
-            if getattr(self, "_map_path", None):
-                with open(self._map_path, "rb") as f:
-                    shutil.copyfileobj(f, out, 1 << 20)
-            for d in self._ordered:
-                with open(d, "rb") as f:
-                    shutil.copyfileobj(f, out, 1 << 20)
-
+        srcs = [self._map_path] if getattr(self, "_map_path", None) else []
+        srcs += self._ordered
         ff = find_ffmpeg()
         sub_srt = self._fetch_subs() if self.subs_lang else None
-        if ff and not raw.endswith(".mp4"):
-            final = self._unique_path(os.path.join(self.out_dir, self.name + ".mp4"))
-            if not self._remux(ff, raw, final):
-                final = self._unique_path(os.path.join(self.out_dir, self.name + ".ts"))
-                shutil.move(raw, final)          # remux olmadi -> .ts (VLC oynar)
-        else:
-            ext = ".mp4" if raw.endswith(".mp4") else ".ts"
+        final = ""
+        if ff and not media.is_fmp4:
+            tmp = os.path.join(parts_dir, "_final.mp4")
+            if self._remux(ff, srcs, tmp):
+                final = self._unique_path(os.path.join(self.out_dir, self.name + ".mp4"))
+                self._io_retry(lambda: os.replace(tmp, final))
+        if self._stop():
+            return
+        if not final:                    # ffmpeg yok/olmadi (.ts, VLC oynar) ya da fMP4
+            ext = ".mp4" if media.is_fmp4 else ".ts"
+            merged = os.path.join(parts_dir, "_merged" + ext)
+            self._concat(srcs, merged)
+            if self._stop():
+                return
             final = self._unique_path(os.path.join(self.out_dir, self.name + ext))
-            shutil.move(raw, final)              # ffmpeg yok ya da zaten mp4
+            self._io_retry(lambda: os.replace(merged, final))
 
         # Altyaziyi mp4'e gom (ikinci gecis; olmazsa harici .srt zaten yanda kalir)
         if sub_srt and ff and final.lower().endswith(".mp4"):
@@ -509,16 +545,81 @@ class Job:
 
         shutil.rmtree(parts_dir, ignore_errors=True)
 
-    def _remux(self, ff, src, dst):
-        for extra in (["-bsf:a", "aac_adtstoasc"], []):
-            cmd = [ff, "-y", "-loglevel", "error", "-i", src, "-c", "copy"] + extra + [dst]
-            try:
-                subprocess.run(cmd, check=True,
-                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                return True
-            except Exception:
-                continue
+    def _concat(self, srcs, raw):
+        """Parcalari sirayla raw'a ekler. Baglanti koparsa son SAGLAM parcanin
+        sonundan devam eder; basa donmez, yarim/cift veri birakmaz."""
+        self._io_retry(lambda: open(raw, "wb").close())
+        pos = 0
+        for src in srcs:
+            if self._stop():
+                return
+
+            def append():
+                with open(src, "rb") as f:
+                    data = f.read()
+                with open(raw, "r+b") as out:
+                    out.truncate(pos)            # yarim kalan denemeyi geri al
+                    out.seek(pos)
+                    out.write(data)
+                    out.flush()
+                    os.fsync(out.fileno())
+                return len(data)
+            pos += self._io_retry(append)
+        size = self._io_retry(lambda: os.path.getsize(raw))
+        if size != pos:
+            raise RuntimeError(f"birlestirme eksik: {size}/{pos} bayt")
+
+    def _remux(self, ff, srcs, tmp):
+        """Parcalari dogrudan ffmpeg'e akitip tmp'ye .mp4 yazar (kopya, yeniden
+        kodlama yok). Ara dosya yok: ag klasorunde trafik yariya iner."""
+        for attempt in range(3):                 # ag koptuysa bastan dene
+            if attempt and self._cancel.wait(IO_WAIT):
+                return False
+            for extra in (["-bsf:a", "aac_adtstoasc"], []):
+                total = self._pipe_to_ffmpeg(
+                    [ff, "-y", "-loglevel", "error", "-f", "mpegts", "-i", "pipe:0",
+                     "-c", "copy"] + extra + [tmp], srcs)
+                if self._stop():
+                    return False
+                # kopya remux bu kadar kuculmez: kucukse dosya yarimdir
+                if total and self._io_retry(lambda: os.path.getsize(tmp)) >= total * 0.5:
+                    return True
         return False
+
+    def _pipe_to_ffmpeg(self, cmd, srcs):
+        """Basariliysa ffmpeg'e verilen bayt sayisini, degilse 0 doner."""
+        def read(path):
+            with open(path, "rb") as f:
+                return f.read()
+
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        total, ok = 0, False
+        try:
+            for src in srcs:
+                if self._stop():
+                    return 0
+                data = self._io_retry(lambda: read(src))
+                try:
+                    proc.stdin.write(data)
+                except OSError:
+                    return 0                     # ffmpeg erken kapandi (yazamadi)
+                total += len(data)
+            try:
+                proc.stdin.close()
+            except OSError:
+                return 0
+            ok = proc.wait() == 0
+            return total if ok else 0
+        finally:
+            if not ok:
+                proc.kill()
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+                proc.wait()
 
     def _embed_subs(self, ff, mp4, srt):
         """Uretilen mp4'e altyaziyi (mov_text) gomer; olmazsa dosyayi bozmadan birakir."""
