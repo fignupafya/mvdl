@@ -138,6 +138,8 @@ class Manager:
                     job.bytes = m.get("bytes", 0)
             elif m.get("state") == "error":
                 job.state = "error"; job.error = "onceki oturumda hata"
+            elif m.get("state") == "canceled":
+                job.state = "canceled"           # iptal edilen is kendiliginden baslamasin
             else:
                 job.state = "queued"
             self.jobs[job.id] = job
