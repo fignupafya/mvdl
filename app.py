@@ -34,6 +34,7 @@ DATA = os.path.dirname(sys.executable) if FROZEN else HERE    # kalici veri (job
 WEB = os.path.join(RES, "web")
 STATE_FILE = os.path.join(DATA, "jobs.json")
 SETTINGS_FILE = os.path.join(DATA, "settings.json")
+CLIP_DIR = os.path.join(DATA, "clips")        # atlanan ek klipler (kaydet denene dek)
 UA = "Mozilla/5.0"
 
 
@@ -105,6 +106,7 @@ class Manager:
             "state": job.state, "out_path": job.out_path,
             "start_sec": job.start_sec, "end_sec": job.end_sec, "subs_lang": job.subs_lang,
             "total": job.total, "done": job.done, "bytes": job.bytes,
+            "skipped": job.skipped,
         }
 
     def _save_jobs(self):
@@ -128,9 +130,12 @@ class Manager:
                 user_max=m.get("user_max", 16), page_url=m.get("page_url"),
                 start_sec=m.get("start_sec"), end_sec=m.get("end_sec"),
                 subs_lang=m.get("subs_lang", ""))
+            job.clip_dir = CLIP_DIR
             # bitmis isler bitmis kalsin; digerleri yeniden kuyruga (resume)
-            if m.get("state") == "done" and m.get("out_path") and os.path.exists(m["out_path"]):
+            # (dosya silinmis/tasinmis ya da NAS kapali olsa bile tekrar indirme)
+            if m.get("state") == "done" and m.get("out_path"):
                 job.state = "done"; job.out_path = m["out_path"]
+                job.skipped = m.get("skipped")
                 job.total = m.get("total", 0); job.done = m.get("done", job.total)
                 try:
                     job.bytes = os.path.getsize(m["out_path"])
@@ -179,6 +184,7 @@ class Manager:
                              user_max=conn or self.settings["default_conn"],
                              page_url=page_url, start_sec=start_sec, end_sec=end_sec,
                              subs_lang=subs_lang or "")
+            job.clip_dir = CLIP_DIR
             self.jobs[jid] = job
             self.order.append(jid)
             self._save_jobs()
@@ -203,6 +209,11 @@ class Manager:
                 self.jobs.pop(jid, None)
                 if jid in self.order:
                     self.order.remove(jid)
+            for clip in (job.skipped or {}).get("clips", []):
+                try:
+                    os.remove(clip)               # sadece bizim sakladigimiz kopya
+                except OSError:
+                    pass
         self._save_jobs()
         return True
 
@@ -382,6 +393,19 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             ok = MGR.control(m.group(1), m.group(2))
             self._send(200, {"ok": ok}); return
+        m = re.match(r"^/api/jobs/([^/]+)/saveclip$", p)
+        if m:
+            job = MGR.jobs.get(m.group(1))
+            try:
+                if not job:
+                    raise FileNotFoundError("is yok")
+                saved = job.save_clips()
+                MGR._save_jobs()
+                reveal_in_folder(saved[0])
+                self._send(200, {"ok": True, "paths": saved})
+            except Exception as e:  # noqa: BLE001
+                self._send(200, {"ok": False, "error": str(e)})
+            return
         if p == "/api/open":
             job = MGR.jobs.get(body.get("id", ""))
             path = job.out_path if (job and job.out_path) else body.get("path", "")

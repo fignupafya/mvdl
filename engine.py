@@ -35,6 +35,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # PC uykudan uyaninca Wi-Fi + SMB'nin geri gelmesine yeter.
 IO_RETRIES = 36
 IO_WAIT = 5.0
+MAX_FOREIGN_CLIP = 60.0     # sn; bicimi farkli ek klipler bundan kisaysa atlanir
 HARD_MAX_CONN = 64          # guvenlik tavani (kullanici 100 dese de gecmez)
 
 
@@ -154,6 +155,8 @@ class Job:
         self.start_sec = start_sec      # sadece bu saniyeden itibaren indir
         self.end_sec = end_sec          # bu saniyeye kadar (izlenen kismi atlamak icin)
         self.subs_lang = subs_lang or ""  # altyazi dili (bos=altyazi yok)
+        self.clip_dir = None            # atlanan ek kliplerin saklanacagi klasor
+        self.skipped = None             # {sec, clips:[yol], saved:[yol]} ya da None
         self._sub_tracks = []           # master'daki altyazi izleri
         self.user_max = max(1, min(int(user_max), HARD_MAX_CONN))
         self.retries = retries
@@ -227,6 +230,8 @@ class Job:
             "throttled": self.throttled, "quality": self.quality,
             "error": self.error, "error_code": self.error_code,
             "out_path": self.out_path,
+            "skipped": ({"sec": self.skipped["sec"], "can_save": bool(self.skipped["clips"]),
+                         "saved": bool(self.skipped["saved"])} if self.skipped else None),
             "page_url": self.page_url, "range": [self.start_sec, self.end_sec],
         }
 
@@ -363,6 +368,7 @@ class Job:
         try:
             self._start_ts = self._last_ts = time.time()
             self.done = 0; self.bytes = 0; self._last_bytes = 0   # tekrar denemede cift sayma
+            self.skipped = None
             self._failures = []
             self.state = "running"
             self.error = ""; self.error_code = ""
@@ -524,6 +530,7 @@ class Job:
         final = ""
         if ff and not media.is_fmp4:
             tmp = os.path.join(parts_dir, "_final.mp4")
+            srcs = self._drop_foreign_clips(ff, media, srcs)
             if self._remux(ff, srcs, tmp):
                 final = self._unique_path(os.path.join(self.out_dir, self.name + ".mp4"))
                 self._io_retry(lambda: os.replace(tmp, final))
@@ -544,6 +551,74 @@ class Job:
         self.out_path = final
 
         shutil.rmtree(parts_dir, ignore_errors=True)
+
+    def save_clips(self):
+        """Atlanan klipleri videonun yanina kopyalar; kaydedilen yollari doner."""
+        sk = self.skipped or {}
+        if not sk.get("clips"):
+            raise FileNotFoundError("klip yok")
+        if sk["saved"] and all(os.path.exists(p) for p in sk["saved"]):
+            return sk["saved"]
+        saved = []
+        for src in sk["clips"]:
+            dst = self._unique_path(os.path.join(self.out_dir, self.name + " - clip.mp4"))
+            shutil.copyfile(src, dst)
+            saved.append(dst)
+        sk["saved"] = saved
+        return saved
+
+    def _probe_format(self, ff, path):
+        """Parcanin (goruntu kodek, boyut, ses kodek, Hz, kanal) bicimi; okunamazsa None."""
+        try:
+            r = subprocess.run([ff, "-hide_banner", "-i", path], capture_output=True,
+                               stdin=subprocess.DEVNULL, timeout=60,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception:
+            return None
+        info = r.stderr.decode("utf-8", "replace")
+        v = re.search(r"Video: (\w+).*?, (\d+x\d+)", info)
+        a = re.search(r"Audio: (\w+).*?, (\d+) Hz, ([^,\s]+)", info)
+        if not v and not a:
+            return None
+        return (v.groups() if v else None, a.groups() if a else None)
+
+    def _drop_foreign_clips(self, ff, media, srcs):
+        """Yayinci araya baska cozunurluk/ses bicimli kisa klip koyabilir (or. 5 sn'lik
+        RTUK uyarisi: 360p/44.1 kHz, bolum 720p/48 kHz). mp4 tek baslik tasir; klip
+        kalirsa TUM video yanlis etiketlenir (takilma, ses kopmasi). Kisa olani videoya
+        katma; clip_dir'e ayri kaydet ve self.skipped ile arayuze bildir."""
+        groups = {}                              # no -> [sure, parcalar]
+        for s, path in zip(media.segments, self._ordered):
+            g = groups.setdefault(s.group, [0.0, []])
+            g[0] += s.duration or 0
+            g[1].append(path)
+        if len(groups) < 2:
+            return srcs
+        total, fmts = {}, {}
+        for no, (dur, paths) in groups.items():
+            fmts[no] = fmt = self._probe_format(ff, paths[0])
+            if fmt:
+                total[fmt] = total.get(fmt, 0) + dur
+        if len(total) < 2:
+            return srcs
+        main = max(total, key=total.get)
+        foreign = sum(d for f, d in total.items() if f != main)
+        if foreign > MAX_FOREIGN_CLIP or foreign > total[main] * 0.5:
+            return srcs                          # ek klip degil, icerik olabilir: atma
+        skip = {p for no, g in groups.items() if fmts[no] and fmts[no] != main for p in g[1]}
+        clips = []
+        for n, fmt in enumerate((f for f in total if f != main), 1):
+            paths = [p for no, g in groups.items() if fmts[no] == fmt for p in g[1]]
+            try:
+                if self.clip_dir:
+                    os.makedirs(self.clip_dir, exist_ok=True)
+                    clip = os.path.join(self.clip_dir, f"{self.id}-{n}.mp4")
+                    if self._remux(ff, paths, clip):
+                        clips.append(clip)
+            except Exception:  # noqa: BLE001
+                pass                             # klip saklanamadi: video yine de insin
+        self.skipped = {"sec": round(foreign, 1), "clips": clips, "saved": []}
+        return [p for p in srcs if p not in skip]
 
     def _concat(self, srcs, raw):
         """Parcalari sirayla raw'a ekler. Baglanti koparsa son SAGLAM parcanin

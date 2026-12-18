@@ -237,6 +237,7 @@ class Segment:
         self.key = key                # Key ya da None
         self.byterange = byterange    # (start, length) ya da None
         self.seq = seq                # media sequence numarasi (IV icin)
+        self.group = 0                # #EXT-X-DISCONTINUITY ile ayrilan bolum no
 
 
 class Media:
@@ -268,10 +269,13 @@ def parse_media(text, base_url):
     pending_duration = 0.0
     pending_range = None
     last_range_end = 0
+    group = 0
 
     for line in lines:
         s = line.strip()
-        if s.startswith("#EXT-X-KEY:"):
+        if s == "#EXT-X-DISCONTINUITY":
+            group += 1
+        elif s.startswith("#EXT-X-KEY:"):
             attrs = parse_attributes(s[len("#EXT-X-KEY:"):])
             method = attrs.get("METHOD", "NONE")
             uri = attrs.get("URI", "")
@@ -322,6 +326,7 @@ def parse_media(text, base_url):
                 byterange=pending_range,
                 seq=running_seq,
             ))
+            media.segments[-1].group = group
             media.total_duration += pending_duration
             idx += 1
             running_seq += 1

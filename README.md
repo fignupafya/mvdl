@@ -64,6 +64,9 @@ quits the app** — nothing keeps running in the background. On Windows, if
   fresh one and resumes from where it left off
 - **Subtitles**: when the stream has them, pick a language — it's saved as a
   `.srt` next to the video and embedded into the `.mp4`
+- **Mixed-format streams**: a short inserted clip with a different resolution or
+  audio format is left out (it would make the whole `.mp4` stutter); the app tells
+  you and can save that clip separately
 - **English / Turkish** UI (top-right toggle, remembered)
 - Choose the download folder; per-download connection count
 

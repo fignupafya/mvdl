@@ -1,6 +1,7 @@
 # --- Kullanıcı verisi / çalışma zamanı durumu ---
 /downloads/
 jobs.json
+/clips/
 settings.json
 mvdl.log
 PATH_yedek.txt

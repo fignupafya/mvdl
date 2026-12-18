@@ -219,6 +219,10 @@ const I18N = {
   "chip.conn":"{n} connections","chip.elapsed":"{t} elapsed","chip.left":"{t} left","chip.throttled":"⚠ slowed down",
   "chip.muxing":"🎞 converting to mp4…","chip.queued":"waiting in queue…","q.best":"best",
   "act.pause":"⏸ Pause","act.resume":"▶ Resume","act.cancel":"✕ Cancel","act.retry":"↻ Retry","act.remove":"Remove",
+  "act.saveclip":"💾 Save clip separately","act.showclip":"📂 Show clip",
+  "chip.skipped":"✂ Skipped a {s}s clip in a different format",
+  "chip.skippedTip":"The broadcaster inserted a short clip with a different resolution or audio format. Merging it would make the whole video stutter, so it was left out.",
+  "clip.fail":"Couldn't save the clip: {m}",
   "act.reveal":"📂 Show in folder","act.open":"▶ Open",
   "det.status":"Status","det.quality":"Quality","det.parts":"Parts","det.size":"Size","det.time":"Time",
   "det.avg":"Avg speed","det.range":"Range","det.file":"File","det.folder":"Folder","det.source":"Source","det.error":"Error",
@@ -257,6 +261,10 @@ const I18N = {
   "chip.conn":"{n} bağlantı","chip.elapsed":"{t} geçti","chip.left":"kalan {t}","chip.throttled":"⚠ yavaşlatıldı",
   "chip.muxing":"🎞 mp4'e dönüştürülüyor…","chip.queued":"sırada bekliyor…","q.best":"en iyi",
   "act.pause":"⏸ Duraklat","act.resume":"▶ Devam","act.cancel":"✕ İptal","act.retry":"↻ Tekrar dene","act.remove":"Kaldır",
+  "act.saveclip":"💾 Klibi ayrı kaydet","act.showclip":"📂 Klibi göster",
+  "chip.skipped":"✂ Biçimi farklı {s} sn'lik klip atlandı",
+  "chip.skippedTip":"Yayıncı araya çözünürlüğü ya da sesi farklı kısa bir klip koymuş. Birleştirilseydi bütün video takılırdı, bu yüzden videoya katılmadı.",
+  "clip.fail":"Klip kaydedilemedi: {m}",
   "act.reveal":"📂 Klasörde göster","act.open":"▶ Aç",
   "det.status":"Durum","det.quality":"Kalite","det.parts":"Parça","det.size":"Boyut","det.time":"Süre",
   "det.avg":"Ort. hız","det.range":"Aralık","det.file":"Dosya","det.folder":"Klasör","det.source":"Kaynak","det.error":"Hata",
@@ -326,7 +334,8 @@ function renderQueue(){
         <span class="chip">⏱ ${t('chip.elapsed',{t:fmtEta(j.elapsed)})}</span>
         <span class="chip">⏳ ${t('chip.left',{t:fmtEta(j.eta)})}</span>
         ${j.throttled?`<span class="chip warnc">${t('chip.throttled')}</span>`:''}`;
-    }else if(st==='done'){mid=`<span class="chip">💾 ${j.mb} MB · ${qLabel}</span>${j.elapsed?`<span class="chip">⏱ ${fmtEta(j.elapsed)}</span>`:''}`;}
+    }else if(st==='done'){mid=`<span class="chip">💾 ${j.mb} MB · ${qLabel}</span>${j.elapsed?`<span class="chip">⏱ ${fmtEta(j.elapsed)}</span>`:''}`;
+      if(j.skipped)mid+=`<span class="chip warnc" title="${esc(t('chip.skippedTip'))}">${t('chip.skipped',{s:Math.max(1,Math.round(j.skipped.sec))})}</span>${j.skipped.can_save?`<button class="btn-ghost btn-sm" onclick="saveClip('${j.id}')">${t(j.skipped.saved?'act.showclip':'act.saveclip')}</button>`:''}`;}
     else if(st==='muxing'){mid=`<span class="chip">${t('chip.muxing')}</span>`;}
     else if(st==='detecting'){mid=`<span class="chip">${t('chip.detecting')}</span>`;}
     else if(st==='error'){mid=`<span class="chip warnc">${esc(errText(j))}</span>`;}
@@ -368,6 +377,7 @@ function renderQueue(){
 function errText(j){return j.error_code?t('err.'+j.error_code):(j.error||t('state.error'));}
 function ctl(id,a){api('POST','/api/jobs/'+id+'/'+a).then(poll);}
 function openJob(id,reveal){api('POST','/api/open',{id,reveal}).then(r=>{if(r&&r.ok===false)alert(t('open.fail',{m:r.error||''}));});}
+function saveClip(id){api('POST','/api/jobs/'+id+'/saveclip').then(r=>{if(r&&r.ok===false)alert(t('clip.fail',{m:r.error||''}));poll();});}
 function toggleExp(id){EXPANDED.has(id)?EXPANDED.delete(id):EXPANDED.add(id);renderQueue();}
 
 // ---------------- add flow ----------------
